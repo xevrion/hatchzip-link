@@ -1,0 +1,4 @@
+[toolchain]
+# The same compiler as HatchZip, so the two build and lint alike.
+channel = "1.95.0"
+components = ["rustfmt", "clippy"]
