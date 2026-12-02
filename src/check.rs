@@ -68,7 +68,7 @@ impl Fit {
     /// before it extracts anything.
     pub fn fits(&self, keep: bool) -> bool {
         let need = if keep { self.kept } else { self.in_place }.unwrap_or(self.download);
-        need + self.keep_free <= self.free
+        need.saturating_add(self.keep_free) <= self.free
     }
 }
 
@@ -84,8 +84,9 @@ pub fn fit(len: u64, listing: Option<&Listing>, free: u64, already: u64, keep_fr
     let less = |n: u64| n.saturating_sub(already);
     Fit {
         free,
-        in_place: listing.map(|l| less(len.max(l.size() + l.largest_compressed()))),
-        kept: listing.map(|l| less(len + l.size())),
+        // Saturating: the sizes come from the server and can be anything.
+        in_place: listing.map(|l| less(len.max(l.size().saturating_add(l.largest_compressed())))),
+        kept: listing.map(|l| less(len.saturating_add(l.size()))),
         download: less(len),
         keep_free,
     }
@@ -166,13 +167,14 @@ pub fn show(
         human(fit.free)
     );
     let verdict = |need: u64| {
-        if need + fit.keep_free <= fit.free {
+        let total = need.saturating_add(fit.keep_free);
+        if total <= fit.free {
             format!("fits, needs about {}", human(need))
         } else {
             format!(
                 "does not fit, needs about {} ({} more)",
                 human(need),
-                human(need + fit.keep_free - fit.free)
+                human(total - fit.free)
             )
         }
     };
@@ -246,5 +248,27 @@ mod tests {
         assert_eq!(f.in_place, Some(1000));
         assert!(f.fits(false));
         assert!(!fit(400, None, 399, 0, 0).fits(false));
+    }
+
+    #[test]
+    fn huge_sizes_from_the_server_do_not_wrap() {
+        let entry = |name: &str| zipdir::Entry {
+            name: name.into(),
+            size: u64::MAX / 2 + 1,
+            compressed: u64::MAX / 2 + 1,
+            dir: false,
+            encrypted: false,
+        };
+        let l = Listing {
+            entries: vec![entry("a"), entry("b")],
+            zip64: true,
+        };
+        assert_eq!(l.size(), u64::MAX);
+        let f = fit(1000, Some(&l), u64::MAX - 1, 0, 0);
+        assert_eq!(f.in_place, Some(u64::MAX));
+        assert_eq!(f.kept, Some(u64::MAX));
+        assert!(!f.fits(false));
+        assert!(!f.fits(true));
+        assert!(!fit(1000, Some(&l), u64::MAX - 1, 0, 1).fits(false));
     }
 }

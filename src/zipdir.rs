@@ -58,7 +58,11 @@ pub struct Listing {
 
 impl Listing {
     pub fn size(&self) -> u64 {
-        self.entries.iter().map(|e| e.size).sum()
+        // Saturating: a hostile directory can claim sizes that add past
+        // u64, and a wrapped sum would say a zip bomb fits.
+        self.entries
+            .iter()
+            .fold(0u64, |sum, e| sum.saturating_add(e.size))
     }
 
     pub fn files(&self) -> usize {

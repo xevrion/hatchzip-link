@@ -220,7 +220,7 @@ fn run(cli: &Cli) -> Result<u8> {
     }
     let dest = absolute(cli.output.as_deref().expect("clap requires -o"))?;
     let (client, url) = http::Client::new(&cli.url, token(cli)?, cli.allow_http)?;
-    let extract_opts = extract::Options {
+    let mut extract_opts = extract::Options {
         dest: &dest,
         keep: cli.keep_archive,
         yes: cli.yes,
@@ -231,12 +231,18 @@ fn run(cli: &Cli) -> Result<u8> {
     // Downloaded already: the rest is hatchzip-core's, journal included.
     if !cli.check
         && let Some(rec) = Record::load(&cli.url, &dest)?
-        && rec.phase == Phase::Extracting
+        && rec.phase != Phase::Downloading
     {
+        let rec = match rec.phase {
+            Phase::Renaming => download::rename(rec)?.1,
+            _ => rec,
+        };
         if !cli.quiet {
             println!("{} is downloaded; extracting.", rec.archive().display());
         }
-        return finish(&rec, &extract_opts);
+        // The archive sat on disk since the run that downloaded it, so it
+        // is hashed again before core takes it.
+        return finish(&rec, &extract_opts, true);
     }
 
     let facts = http::probe(&client, &url)?;
@@ -293,12 +299,30 @@ fn run(cli: &Cli) -> Result<u8> {
         );
     }
 
+    // Asked now rather than after a long download that a script without
+    // --yes would then fail at.
+    if !cli.keep_archive {
+        confirm(
+            &format!(
+                "Download into {} and remove {} as it is extracted?",
+                dest.display(),
+                rec.name
+            ),
+            cli.yes,
+        )?;
+        extract_opts.yes = true;
+    }
+
     let (_, rec) = download::run(&client, &opts, rec, &STOP)?;
-    finish(&rec, &extract_opts)
+    download::crash_point("handoff");
+    finish(&rec, &extract_opts, false)
 }
 
-fn finish(rec: &Record, opts: &extract::Options) -> Result<u8> {
-    match extract::extract(&rec.archive(), opts, &STOP)? {
+/// Hands the archive to core. Until core has its own journal, the archive
+/// is checked against the record first; `rehash` hashes it again too.
+fn finish(rec: &Record, opts: &extract::Options, rehash: bool) -> Result<u8> {
+    let check = || download::verify_archive(rec, rehash);
+    match extract::extract(&rec.archive(), opts, &check, &STOP)? {
         extract::Ended::Extracted => {
             rec.delete()?;
             Ok(0)
@@ -331,10 +355,15 @@ fn forget(cli: &Cli) -> Result<u8> {
         }
         rec.delete()?;
     }
+    // Without the query, which for a signed link is a secret.
+    let url = cli
+        .url
+        .parse()
+        .map_or_else(|_| "that URL".to_string(), |u| http::shown(&u));
     if found == 0 {
-        println!("This computer has no record of downloading {}.", cli.url);
+        println!("This computer has no record of downloading {url}.");
     } else {
-        println!("Forgot {}.", cli.url);
+        println!("Forgot {url}.");
     }
     Ok(0)
 }

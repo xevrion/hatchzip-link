@@ -600,12 +600,14 @@ dependencies = [
  "fs4",
  "hatchzip-core",
  "indicatif",
+ "libc",
  "rustls",
  "serde",
  "serde_json",
  "sha2",
  "tempfile",
  "ureq",
+ "windows-sys 0.61.2",
  "zip",
 ]
 

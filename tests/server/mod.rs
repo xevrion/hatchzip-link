@@ -1,6 +1,7 @@
 //! A small HTTP/1.1 server on 127.0.0.1 for the tests, with the faults a
 //! real server can have: no ranges, a changed ETag, two different lengths,
-//! a dropped connection, a compressed transfer, a redirect.
+//! a dropped connection, a compressed transfer, a redirect, a refused or
+//! dropped HEAD, a range claiming fewer bytes than it sends.
 
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
@@ -30,6 +31,13 @@ pub struct State {
     pub drops: Vec<u64>,
     /// `path` answers 302 with this Location.
     pub redirects: HashMap<String, String>,
+    /// HEAD answers this status with no body.
+    pub head_status: Option<u16>,
+    /// HEAD gets no answer: the connection is closed.
+    pub head_hangup: bool,
+    /// A ranged reply's Content-Range ends this many bytes early, while the
+    /// body and Content-Length still carry the whole range.
+    pub range_short: u64,
     pub seen: Vec<Seen>,
 }
 
@@ -45,6 +53,9 @@ impl State {
             get_len: None,
             drops: Vec::new(),
             redirects: HashMap::new(),
+            head_status: None,
+            head_hangup: false,
+            range_short: 0,
             seen: Vec::new(),
         }
     }
@@ -126,6 +137,18 @@ fn serve(conn: TcpStream, state: &Mutex<State>) -> std::io::Result<()> {
         out.write_all(resp.as_bytes())?;
         return Ok(());
     }
+    if method == "HEAD" && s.head_hangup {
+        out.shutdown(Shutdown::Both)?;
+        return Ok(());
+    }
+    if method == "HEAD"
+        && let Some(code) = s.head_status
+    {
+        let resp =
+            format!("HTTP/1.1 {code} Refused\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        out.write_all(resp.as_bytes())?;
+        return Ok(());
+    }
 
     let total = s.body.len() as u64;
     let mut range = headers
@@ -153,7 +176,12 @@ fn serve(conn: TcpStream, state: &Mutex<State>) -> std::io::Result<()> {
     let (start, end) = match range {
         Some((a, b)) => {
             head.push_str("HTTP/1.1 206 Partial Content\r\n");
-            head.push_str(&format!("Content-Range: bytes {a}-{b}/{total}\r\n"));
+            let claimed = if open_ended {
+                b.saturating_sub(s.range_short).max(a)
+            } else {
+                b
+            };
+            head.push_str(&format!("Content-Range: bytes {a}-{claimed}/{total}\r\n"));
             (a, b + 1)
         }
         None => {

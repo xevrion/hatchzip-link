@@ -19,15 +19,30 @@ use crate::platform;
 #[serde(rename_all = "lowercase")]
 pub enum Phase {
     Downloading,
+    /// Downloaded and verified; the rename to the archive's name may or may
+    /// not have happened. Saved before the rename, so a crash at it leaves
+    /// a record that accepts either name.
+    Renaming,
     /// Downloaded, verified and renamed, then handed to hatchzip-core,
     /// whose journal and record take over. Kept until core finishes, so
-    /// running the same command again resumes the extraction.
+    /// running the same command again resumes the extraction; before core
+    /// has a journal, the archive is checked again against this record.
     Extracting,
+}
+
+/// The file itself rather than its name: the device and inode on Unix, the
+/// volume serial number and file index on Windows. A rename keeps it; a file
+/// put in its place has another one.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileId {
+    pub volume: u64,
+    pub index: u64,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct Record {
-    /// The URL as the person typed it.
+    /// The URL as the person typed it, query included: records are matched
+    /// on it. The record is in the person's own profile folder.
     pub url: String,
     pub final_url: String,
     pub dir: PathBuf,
@@ -42,6 +57,10 @@ pub struct Record {
     /// The hash the person gave, in lowercase hex.
     pub sha256: Option<String>,
     pub phase: Phase,
+    /// The download this run created, recorded right after `create_new`
+    /// made it. `None` until then.
+    #[serde(default)]
+    pub file: Option<FileId>,
 }
 
 fn dir() -> Result<PathBuf> {

@@ -61,7 +61,7 @@ fn report(job: &Job, out: &Path, resuming: bool, opts: &Options, keep: bool) -> 
         println!(
             "Insufficient disk space: {} more is required. Free up space or lower --keep-free. \
              The archive is downloaded and kept; run the same command again to extract it.",
-            human(plan.needed + plan.keep_free - plan.free)
+            human((plan.needed + plan.keep_free).saturating_sub(plan.free))
         );
     }
     Ok(plan.fits)
@@ -83,7 +83,14 @@ fn bar(total: u64, quiet: bool) -> ProgressBar {
     bar
 }
 
-pub fn extract(archive: &Path, opts: &Options, stop: &AtomicBool) -> Result<Ended> {
+/// `fresh` runs when core has no journal for the archive yet, before
+/// anything is planned: the caller's last chance to check the file.
+pub fn extract(
+    archive: &Path,
+    opts: &Options,
+    fresh: &dyn Fn() -> Result<()>,
+    stop: &AtomicBool,
+) -> Result<Ended> {
     let (primary, paths) = session::locate(archive)?;
     let reads = Arc::new(Reads::default());
     // The same variable the hatchzip command reads, so an encrypted archive
@@ -121,6 +128,7 @@ pub fn extract(archive: &Path, opts: &Options, stop: &AtomicBool) -> Result<Ende
             (job, journal)
         }
         State::Fresh(job, out) => {
+            fresh()?;
             if let Some(why) = job.in_place_refusal()
                 && !opts.keep
             {

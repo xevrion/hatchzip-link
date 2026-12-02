@@ -31,6 +31,62 @@ fn flush_every() -> u64 {
     256 << 20
 }
 
+/// Test knob: exits at a named durable step, as a crash or a kill would,
+/// so the tests can check that the next run picks up from there.
+pub fn crash_point(step: &str) {
+    if cfg!(debug_assertions) && std::env::var("HATCHZIP_LINK_CRASH_AT").is_ok_and(|s| s == step) {
+        std::process::exit(86);
+    }
+}
+
+/// The way out of a download that can't continue. The URL is not repeated:
+/// a signed link's query is a secret, and the person has it already.
+fn forget_hint(dest: &Path) -> String {
+    format!(
+        "Run hatchzip-link --forget with the same URL and -o {} to start over",
+        dest.display()
+    )
+}
+
+/// Opens `path` only if it is the file this computer's record names: not a
+/// link to somewhere else, not a second name of another file, and not
+/// another file put in its place. `None` when nothing is there.
+///
+/// Anyone who can write to the destination could swap the download for a
+/// link to a file of the person's; truncating and writing it would then
+/// damage that file (the GHSA-4cc7 class, reached through the path).
+fn open_ours(path: &Path, rec: &Record, write: bool) -> Result<Option<File>> {
+    let not_ours = |why: &str| {
+        anyhow::anyhow!(
+            "{} {why}, so it is not the file this computer downloaded. Nothing was changed. {}",
+            path.display(),
+            forget_hint(&rec.dir)
+        )
+    };
+    let file = match platform::open_no_follow(path, write) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) if fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) => {
+            return Err(not_ours("is a link"));
+        }
+        Err(e) => return Err(e).with_context(|| format!("opening {}", path.display())),
+    };
+    let me = platform::identity(&file).with_context(|| format!("reading {}", path.display()))?;
+    if !me.regular {
+        return Err(not_ours("is not a regular file"));
+    }
+    if me.links != 1 {
+        return Err(not_ours("has another name (a hard link)"));
+    }
+    match rec.file {
+        Some(id) if id == me.id => Ok(Some(file)),
+        Some(_) => Err(not_ours("was replaced by another file")),
+        None => Err(not_ours(
+            "was not created by a run this computer has a record of",
+        )),
+    }
+}
+
 pub struct Options<'a> {
     /// The URL as typed, which every request starts from: a signed URL it
     /// redirects to may have expired by the time a resume runs.
@@ -53,18 +109,26 @@ pub fn prepare(opts: &Options, facts: &Facts) -> Result<Record> {
             && given != had
         {
             bail!(
-                "this download was started with a different --sha256. Run hatchzip-link \
-                 --forget {} -o {} to start over",
-                opts.typed,
-                opts.dest.display()
+                "this download was started with a different --sha256. {}",
+                forget_hint(opts.dest)
             );
+        }
+        let mut rec = rec;
+        // Nothing kept yet: what the server says now is what to download.
+        if rec.phase == Phase::Downloading && rec.flushed == 0 {
+            rec.len = facts.len;
+            rec.etag = facts.etag.clone();
+            rec.last_modified = facts.last_modified.clone();
+            rec.final_url = shown(&facts.url);
         }
         return Ok(rec);
     }
     let name = match opts.name {
         Some(n) => name::sanitize(n)?,
         // The URL the person typed names the file; a redirect target is the
-        // server's choice, and for signed download links it is often an ID.
+        // server's choice, and for signed download links it is often an ID,
+        // so it is only the fallback. Either way it is reduced to one safe
+        // name.
         None => name::from_url(opts.url).or_else(|_| name::from_url(&facts.url))?,
     };
     refuse_strays(opts.dest, &name)?;
@@ -79,6 +143,7 @@ pub fn prepare(opts: &Options, facts: &Facts) -> Result<Record> {
         flushed: 0,
         sha256: opts.sha256.map(str::to_string),
         phase: Phase::Downloading,
+        file: None,
     })
 }
 
@@ -104,11 +169,12 @@ fn refuse_strays(dest: &Path, name: &str) -> Result<()> {
     Ok(())
 }
 
-/// The SHA-256 of the first `len` bytes on disk: on resume the prefix is
-/// hashed again rather than trusting saved hasher state.
-fn hash_prefix(path: &Path, len: u64) -> Result<Sha256> {
+/// The SHA-256 of the first `len` bytes of `f`: on resume the prefix is
+/// hashed again rather than trusting saved hasher state. Read through the
+/// handle already checked, never the path again.
+fn hash_prefix(f: &mut File, path: &Path, len: u64) -> Result<Sha256> {
     let mut h = Sha256::new();
-    let mut f = File::open(path).with_context(|| format!("reading {}", path.display()))?;
+    f.seek(SeekFrom::Start(0))?;
     let mut left = len;
     let mut buf = vec![0u8; 1 << 20];
     while left > 0 {
@@ -157,7 +223,11 @@ impl Download<'_> {
             .sync_data()
             .with_context(|| format!("flushing {}", self.rec.partial().display()))?;
         self.rec.flushed = self.pos;
-        self.rec.save()
+        self.rec.save()?;
+        if self.pos > 0 {
+            crash_point("checkpoint");
+        }
+        Ok(())
     }
 
     /// Back to byte 0, after the person agreed: the bytes on disk are of
@@ -231,7 +301,36 @@ impl Download<'_> {
                 Ok(end - start + 1)
             }
             StatusCode::OK => {
-                let len = reply.content_length();
+                // Checked before anything on disk changes, so a bad reply
+                // costs no progress.
+                let Some(len) = reply.content_length() else {
+                    bail!(
+                        "{} sent the file without a Content-Length, so its length cannot be \
+                         checked. Nothing from this reply was written",
+                        shown(&reply.url)
+                    );
+                };
+                if len != self.rec.len {
+                    if self.pos == 0 {
+                        bail!(
+                            "{} now says the file is {len} bytes, but it was {} bytes when \
+                             checked. Nothing was written; run the command again to check it \
+                             anew",
+                            shown(&reply.url),
+                            self.rec.len
+                        );
+                    }
+                    // Another size needs the fit check again, which only a
+                    // fresh run makes.
+                    bail!(
+                        "{} now says the file is {len} bytes, but it was {} bytes when the \
+                         download started, so the file on the server changed. Nothing from \
+                         this reply was written. {}, which checks the new file's size first",
+                        shown(&reply.url),
+                        self.rec.len,
+                        forget_hint(&self.rec.dir)
+                    );
+                }
                 if self.pos > 0 {
                     // If-Range sends the whole file when it changed, and a
                     // server without ranges always does.
@@ -241,28 +340,12 @@ impl Download<'_> {
                         "The server does not support resuming."
                     };
                     self.restart(why)?;
-                    if let Some(len) = len {
-                        self.rec.len = len;
-                    }
                     self.rec.etag = reply.etag();
                     self.rec.last_modified = reply.last_modified();
                     self.rec.final_url = shown(&reply.url);
                     self.rec.save()?;
                 }
-                match len {
-                    Some(l) if l == self.rec.len => Ok(l),
-                    Some(l) => bail!(
-                        "{} now says the file is {l} bytes, but it was {} bytes when checked. \
-                         Nothing was written; run the command again to check it anew",
-                        shown(&reply.url),
-                        self.rec.len
-                    ),
-                    None => bail!(
-                        "{} sent the file without a Content-Length, so its length cannot be \
-                         checked",
-                        shown(&reply.url)
-                    ),
-                }
+                Ok(len)
             }
             s => bail!("{} answered {s}", shown(&reply.url)),
         }
@@ -329,51 +412,50 @@ pub fn run(
 ) -> Result<(PathBuf, Record)> {
     let partial = rec.partial();
     fs::create_dir_all(opts.dest).with_context(|| format!("creating {}", opts.dest.display()))?;
+    if rec.phase == Phase::Renaming {
+        return rename(rec);
+    }
     if rec.sha256.is_none() {
         rec.sha256 = opts.sha256.map(str::to_string);
     }
     // The record first: a crash before the file exists leaves a record of
     // nothing, which the next run fills in, not a file nobody vouches for.
     rec.save()?;
-    let file = match fs::symlink_metadata(&partial) {
-        Ok(m) if m.is_file() => {
-            if m.len() < rec.flushed {
-                bail!(
-                    "{} is shorter than this computer's record of it, so something else changed \
-                     it. Run hatchzip-link --forget {} -o {} to start over",
-                    partial.display(),
-                    opts.typed,
-                    opts.dest.display()
-                );
-            }
-            OpenOptions::new().write(true).open(&partial)
-        }
-        Ok(_) => bail!(
-            "{} is not a regular file. Delete it, then run the command again",
-            partial.display()
-        ),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound && rec.flushed == 0 => {
+    let mut file = match open_ours(&partial, &rec, true)? {
+        Some(f) => f,
+        None if rec.flushed == 0 => {
             // Never through a link: create_new fails on anything in the way.
-            OpenOptions::new()
+            let f = OpenOptions::new()
+                .read(true)
                 .write(true)
                 .create_new(true)
                 .open(&partial)
+                .with_context(|| format!("creating {}", partial.display()))?;
+            let me =
+                platform::identity(&f).with_context(|| format!("reading {}", partial.display()))?;
+            rec.file = Some(me.id);
+            rec.save()?;
+            f
         }
-        Err(_) => bail!(
-            "{} is gone, so the download cannot continue. Run hatchzip-link --forget {} -o {} \
-             to start over",
+        None => bail!(
+            "{} is gone, so the download cannot continue. {}",
             partial.display(),
-            opts.typed,
-            opts.dest.display()
+            forget_hint(opts.dest)
         ),
+    };
+    if file.metadata()?.len() < rec.flushed {
+        bail!(
+            "{} is shorter than this computer's record of it, so something else changed it. {}",
+            partial.display(),
+            forget_hint(opts.dest)
+        );
     }
-    .with_context(|| format!("opening {}", partial.display()))?;
     // Anything past the record was written but never flushed and recorded.
     file.set_len(rec.flushed)?;
 
     let pos = rec.flushed;
     let hasher = match &rec.sha256 {
-        Some(_) if pos > 0 => Some(hash_prefix(&partial, pos)?),
+        Some(_) if pos > 0 => Some(hash_prefix(&mut file, &partial, pos)?),
         Some(_) => Some(Sha256::new()),
         None => None,
     };
@@ -448,15 +530,13 @@ pub fn run(
     d.rec.flushed = d.pos;
     d.rec.save()?;
 
-    let on_disk = fs::metadata(&partial)?.len();
+    let on_disk = d.file.metadata()?.len();
     if on_disk != d.rec.len {
         bail!(
-            "{} is {on_disk} bytes but the server said {}. Run hatchzip-link --forget {} -o {} \
-             to start over",
+            "{} is {on_disk} bytes but the server said {}. {}",
             partial.display(),
             d.rec.len,
-            opts.typed,
-            opts.dest.display()
+            forget_hint(opts.dest)
         );
     }
     if let (Some(want), Some(h)) = (d.rec.sha256.clone(), d.hasher.take()) {
@@ -464,26 +544,104 @@ pub fn run(
         if got != want {
             bail!(
                 "the download's SHA-256 is {got}, not the {want} given with --sha256. It was \
-                 not extracted and is left at {} for inspection. Run hatchzip-link --forget {} \
-                 -o {} to delete it",
+                 not extracted and is left at {} for inspection. Run hatchzip-link --forget \
+                 with the same URL and -o {} to delete it",
                 partial.display(),
-                opts.typed,
                 opts.dest.display()
             );
         }
     }
-    let archive = d.rec.archive();
-    if fs::symlink_metadata(&archive).is_ok() {
+    drop(d.file);
+    let mut rec = d.rec;
+    // Before the rename, so a crash at it leaves a record that knows the
+    // file may be under either name.
+    rec.phase = Phase::Renaming;
+    rec.save()?;
+    crash_point("record");
+    rename(rec)
+}
+
+/// The rename from the download's name to the archive's, from
+/// [`Phase::Renaming`]: done now, or found done by a run that stopped right
+/// after it. Either way the file must be the one this computer downloaded,
+/// whole.
+pub fn rename(mut rec: Record) -> Result<(PathBuf, Record)> {
+    let partial = rec.partial();
+    let archive = rec.archive();
+    let whole = |f: &File, path: &Path| -> Result<()> {
+        let len = f.metadata()?.len();
+        if len != rec.len {
+            bail!(
+                "{} is {len} bytes, but {} were downloaded, so something else changed it. \
+                 Nothing was extracted. {}",
+                path.display(),
+                rec.len,
+                forget_hint(&rec.dir)
+            );
+        }
+        Ok(())
+    };
+    if let Some(f) = open_ours(&partial, &rec, false)? {
+        whole(&f, &partial)?;
+        drop(f);
+        if fs::symlink_metadata(&archive).is_ok() {
+            bail!(
+                "{} appeared while downloading. Move it away, then run the same command again",
+                archive.display()
+            );
+        }
+        fs::rename(&partial, &archive)
+            .with_context(|| format!("renaming {} to {}", partial.display(), archive.display()))?;
+        platform::sync_dir(&rec.dir).ok();
+        crash_point("renamed");
+    } else if let Some(f) = open_ours(&archive, &rec, false)? {
+        whole(&f, &archive)?;
+    } else {
         bail!(
-            "{} appeared while downloading. Move it away, then run the same command again",
-            archive.display()
+            "neither {} nor {} is there any more, so the download is lost. {}",
+            partial.display(),
+            archive.display(),
+            forget_hint(&rec.dir)
         );
     }
-    drop(d.file);
-    fs::rename(&partial, &archive)
-        .with_context(|| format!("renaming {} to {}", partial.display(), archive.display()))?;
-    platform::sync_dir(opts.dest).ok();
-    d.rec.phase = Phase::Extracting;
-    d.rec.save()?;
-    Ok((archive, d.rec))
+    rec.phase = Phase::Extracting;
+    rec.save()?;
+    Ok((archive, rec))
+}
+
+/// Checks, before hatchzip-core starts on it, that the archive is still the
+/// file that was downloaded and verified: same file, whole, and with
+/// `rehash`, still matching `--sha256`. Once core has its journal the
+/// archive shrinks as it extracts, and core's own record takes over.
+pub fn verify_archive(rec: &Record, rehash: bool) -> Result<()> {
+    let archive = rec.archive();
+    let Some(mut f) = open_ours(&archive, rec, false)? else {
+        bail!(
+            "{} is gone, so there is nothing to extract. {}",
+            archive.display(),
+            forget_hint(&rec.dir)
+        );
+    };
+    let len = f.metadata()?.len();
+    if len != rec.len {
+        bail!(
+            "{} is {len} bytes, but {} were downloaded, so something else changed it. Nothing \
+             was extracted. {}",
+            archive.display(),
+            rec.len,
+            forget_hint(&rec.dir)
+        );
+    }
+    if rehash && let Some(want) = &rec.sha256 {
+        let got = hex(&hash_prefix(&mut f, &archive, rec.len)?.finalize());
+        if got != *want {
+            bail!(
+                "{}'s SHA-256 is now {got}, not the {want} given with --sha256, so it changed \
+                 after the download. Nothing was extracted. {}",
+                archive.display(),
+                forget_hint(&rec.dir)
+            );
+        }
+    }
+    Ok(())
 }

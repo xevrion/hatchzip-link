@@ -78,6 +78,10 @@ impl Env {
     }
 
     fn run(&self, args: &[&str]) -> Output {
+        self.run_with(args, &[])
+    }
+
+    fn run_with(&self, args: &[&str], envs: &[(&str, &str)]) -> Output {
         let mut c = Command::new(env!("CARGO_BIN_EXE_hatchzip-link"));
         c.args(args)
             .arg("-o")
@@ -96,6 +100,7 @@ impl Env {
         ] {
             c.env_remove(v);
         }
+        c.envs(envs.iter().copied());
         c.output().unwrap()
     }
 
@@ -450,4 +455,393 @@ fn a_finished_download_is_extracted_on_the_next_run_without_downloading_again() 
         "nothing downloaded again"
     );
     assert_eq!(env.records(), 0);
+}
+
+#[test]
+fn asks_before_downloading_when_the_archive_would_be_removed() {
+    let zip = make_zip(&files(16));
+    let server = Server::start(zip);
+    let env = Env::new();
+    // No --yes, no --keep-archive, no terminal: it stops before the
+    // download, not after it.
+    let o = env.run(&[&server.url("/archive.zip")]);
+    assert_eq!(o.status.code(), Some(1), "{}", text(&o));
+    assert!(text(&o).contains("Pass --yes"), "{}", text(&o));
+    assert!(server.downloads().is_empty(), "{:?}", server.seen());
+    assert!(!env.partial().exists());
+}
+
+#[test]
+fn refuses_a_range_with_more_bytes_than_it_promised() {
+    let zip = make_zip(&files(17));
+    let server = Server::start(zip.clone());
+    server.with(|s| {
+        s.drops = vec![100_000];
+        s.range_short = 10;
+    });
+    let env = Env::new();
+    let o = env.run(&["--yes", &server.url("/archive.zip")]);
+    assert_eq!(o.status.code(), Some(1), "{}", text(&o));
+    assert!(
+        text(&o).contains("more bytes than it promised"),
+        "{}",
+        text(&o)
+    );
+    assert!(!env.dest.join("archive.zip").exists());
+    let len = std::fs::metadata(env.partial()).unwrap().len();
+    assert!(len < zip.len() as u64, "{len}");
+    assert_eq!(std::fs::read(env.partial()).unwrap(), zip[..len as usize]);
+}
+
+#[test]
+fn a_weak_etag_alone_resumes_only_with_sha256() {
+    let files = files(18);
+    let zip = make_zip(&files);
+    let url_path = "/archive.zip";
+
+    // Without --sha256: starting over needs a yes, and starts from byte 0.
+    let server = Server::start(zip.clone());
+    server.with(|s| {
+        s.etag = Some("W/\"v1\"".into());
+        s.last_modified = None;
+        s.drops = vec![100_000];
+    });
+    let env = Env::new();
+    let url = server.url(url_path);
+    let o = env.run(&["--retries", "0", "--keep-archive", &url]);
+    assert_eq!(o.status.code(), Some(1), "{}", text(&o));
+    let o = env.run(&["--keep-archive", &url]);
+    assert_eq!(o.status.code(), Some(1), "{}", text(&o));
+    assert!(text(&o).contains("no strong ETag"), "{}", text(&o));
+    assert_eq!(std::fs::metadata(env.partial()).unwrap().len(), 100_000);
+    let o = env.run(&["--keep-archive", "--yes", &url]);
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o));
+    assert_extracted(&env.dest, &files);
+    let last = server.downloads().pop().unwrap();
+    assert!(!last.headers.contains_key("range"), "{last:?}");
+
+    // With --sha256: a plain Range resume, the hash catches a mix.
+    let server = Server::start(zip.clone());
+    server.with(|s| {
+        s.etag = Some("W/\"v1\"".into());
+        s.last_modified = None;
+        s.drops = vec![100_000];
+    });
+    let env = Env::new();
+    let url = server.url(url_path);
+    let hash = sha(&zip);
+    let o = env.run(&["--retries", "0", "--yes", "--sha256", &hash, &url]);
+    assert_eq!(o.status.code(), Some(1), "{}", text(&o));
+    let o = env.run(&["--yes", "--sha256", &hash, &url]);
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o));
+    assert_extracted(&env.dest, &files);
+    let last = server.downloads().pop().unwrap();
+    assert_eq!(
+        last.headers.get("range").map(String::as_str),
+        Some("bytes=100000-")
+    );
+    assert!(!last.headers.contains_key("if-range"), "{last:?}");
+}
+
+#[test]
+fn follows_ten_redirects_and_refuses_a_loop_or_an_eleventh() {
+    let zip = make_zip(&files(19));
+    let server = Server::start(zip);
+    let target = server.url("/archive.zip");
+    server.with(|s| {
+        s.redirects.insert("/loop".into(), "/loop".into());
+        for i in 1..11 {
+            s.redirects.insert(format!("/r{i}"), format!("/r{}", i + 1));
+        }
+        s.redirects.insert("/r11".into(), target.clone());
+    });
+    let env = Env::new();
+    // /r2 to /r11, then the file: ten redirects.
+    let o = env.run(&["--check", &server.url("/r2")]);
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o));
+    for path in ["/r1", "/loop"] {
+        let o = env.run(&["--check", &server.url(path)]);
+        assert_eq!(o.status.code(), Some(1), "{}", text(&o));
+        assert!(
+            text(&o).contains("redirected more than 10 times"),
+            "{}",
+            text(&o)
+        );
+    }
+}
+
+#[test]
+fn a_refused_or_dropped_head_falls_back_to_the_ranged_get() {
+    let files = files(20);
+    let zip = make_zip(&files);
+    for (status, hangup) in [(Some(405), false), (Some(403), false), (None, true)] {
+        let server = Server::start(zip.clone());
+        server.with(|s| {
+            s.head_status = status;
+            s.head_hangup = hangup;
+        });
+        let env = Env::new();
+        let o = env.run(&["--check", &server.url("/archive.zip")]);
+        assert_eq!(
+            o.status.code(),
+            Some(0),
+            "{status:?} {hangup}: {}",
+            text(&o)
+        );
+        assert!(text(&o).contains("4 entries"), "{}", text(&o));
+        let o = env.run(&["--yes", &server.url("/archive.zip")]);
+        assert_eq!(
+            o.status.code(),
+            Some(0),
+            "{status:?} {hangup}: {}",
+            text(&o)
+        );
+        assert_extracted(&env.dest, &files);
+    }
+}
+
+#[test]
+fn check_against_a_server_without_ranges() {
+    let zip = make_zip(&files(21));
+    let server = Server::start(zip);
+    server.with(|s| s.ranges = false);
+    let env = Env::new();
+    let o = env.run(&["--check", &server.url("/archive.zip")]);
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o));
+    assert!(text(&o).contains("Extracted size unknown"), "{}", text(&o));
+    assert!(
+        text(&o).contains("does not support resuming"),
+        "{}",
+        text(&o)
+    );
+}
+
+/// Plants `plant` at the partial's path after a first run left 120,000
+/// bytes there, and checks that the next run refuses it and leaves the
+/// victim alone.
+fn refuses_planted_partial(seed: u32, plant: impl FnOnce(&Path, &Path), why: &str) {
+    let zip = make_zip(&files(seed));
+    let server = Server::start(zip);
+    server.with(|s| s.drops = vec![120_000]);
+    let env = Env::new();
+    let url = server.url("/archive.zip");
+    let o = env.run(&["--yes", "--retries", "0", &url]);
+    assert_eq!(o.status.code(), Some(1), "{}", text(&o));
+    assert_eq!(std::fs::metadata(env.partial()).unwrap().len(), 120_000);
+
+    let victim = env.state.parent().unwrap().join("victim.bin");
+    let precious = noise(200_000, seed + 100);
+    std::fs::write(&victim, &precious).unwrap();
+    std::fs::remove_file(env.partial()).unwrap();
+    plant(&victim, &env.partial());
+
+    let o = env.run(&["--yes", &url]);
+    assert_eq!(o.status.code(), Some(1), "{}", text(&o));
+    assert!(text(&o).contains(why), "{}", text(&o));
+    assert!(
+        std::fs::read(&victim).unwrap() == precious,
+        "victim changed"
+    );
+    assert!(!env.dest.join("archive.zip").exists());
+}
+
+#[test]
+fn refuses_a_hard_link_planted_at_the_partial() {
+    refuses_planted_partial(
+        22,
+        |victim, partial| std::fs::hard_link(victim, partial).unwrap(),
+        "hard link",
+    );
+}
+
+#[test]
+fn refuses_another_file_planted_at_the_partial() {
+    refuses_planted_partial(
+        23,
+        |victim, partial| {
+            std::fs::copy(victim, partial).unwrap();
+        },
+        "replaced by another file",
+    );
+}
+
+// Symbolic links need no privilege on Unix; on Windows they do, and the
+// reparse-point refusal there is the same code path as the hard link test's.
+#[cfg(unix)]
+#[test]
+fn refuses_a_symlink_planted_at_the_partial() {
+    refuses_planted_partial(
+        24,
+        |victim, partial| std::os::unix::fs::symlink(victim, partial).unwrap(),
+        "is a link",
+    );
+}
+
+#[test]
+fn a_changed_length_on_resume_keeps_the_progress() {
+    let zip = make_zip(&files(25));
+    let server = Server::start(zip);
+    server.with(|s| s.drops = vec![100_000]);
+    let env = Env::new();
+    let url = server.url("/archive.zip");
+    let o = env.run(&["--yes", "--retries", "0", &url]);
+    assert_eq!(o.status.code(), Some(1), "{}", text(&o));
+
+    let mut bigger = files(26);
+    bigger.push(("extra.bin".into(), noise(50_000, 99)));
+    server.with(|s| {
+        s.body = make_zip(&bigger);
+        s.etag = Some("\"v2\"".into());
+    });
+    let o = env.run(&["--yes", &url]);
+    assert_eq!(o.status.code(), Some(1), "{}", text(&o));
+    assert!(text(&o).contains("now says the file is"), "{}", text(&o));
+    assert!(text(&o).contains("--forget"), "{}", text(&o));
+    assert_eq!(std::fs::metadata(env.partial()).unwrap().len(), 100_000);
+}
+
+#[test]
+fn messages_leave_out_the_query() {
+    let zip = make_zip(&files(27));
+    let server = Server::start(zip);
+    let env = Env::new();
+    let url = server.url("/archive.zip?sig=s3cret");
+    let o = env.run(&["--yes", "--sha256", &"0".repeat(64), &url]);
+    assert_eq!(o.status.code(), Some(1), "{}", text(&o));
+    assert!(!text(&o).contains("s3cret"), "{}", text(&o));
+    let o = env.run(&["--forget", &url]);
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o));
+    assert!(!text(&o).contains("s3cret"), "{}", text(&o));
+}
+
+/// Kills the run at `step`, then checks that the same command finishes the
+/// job, downloading no more than `more` times again.
+fn survives_a_kill_at(seed: u32, step: &str, more: usize) {
+    let files = files(seed);
+    let zip = make_zip(&files);
+    let server = Server::start(zip.clone());
+    let env = Env::new();
+    let url = server.url("/archive.zip");
+    let hash = sha(&zip);
+    let args = ["--yes", "--sha256", hash.as_str(), url.as_str()];
+    let o = env.run_with(&args, &[("HATCHZIP_LINK_CRASH_AT", step)]);
+    assert_eq!(o.status.code(), Some(86), "{step}: {}", text(&o));
+    assert_eq!(env.records(), 1, "{step}");
+    let before = server.downloads().len();
+
+    let o = env.run(&args);
+    assert_eq!(o.status.code(), Some(0), "{step}: {}", text(&o));
+    assert_extracted(&env.dest, &files);
+    assert_eq!(env.records(), 0, "{step}");
+    assert!(!env.partial().exists(), "{step}");
+    assert!(!env.dest.join("archive.zip").exists(), "{step}");
+    assert!(
+        server.downloads().len() - before <= more,
+        "{step}: {:?}",
+        server.downloads()
+    );
+}
+
+#[test]
+fn a_kill_after_a_checkpoint_resumes() {
+    survives_a_kill_at(28, "checkpoint", 1);
+}
+
+#[test]
+fn a_kill_after_the_record_before_the_rename_finishes() {
+    survives_a_kill_at(29, "record", 0);
+}
+
+#[test]
+fn a_kill_between_the_rename_and_the_record_finishes() {
+    survives_a_kill_at(30, "renamed", 0);
+}
+
+#[test]
+fn a_kill_at_the_hand_off_finishes() {
+    survives_a_kill_at(31, "handoff", 0);
+}
+
+#[test]
+fn a_kill_after_a_checkpoint_resumes_with_a_range() {
+    let zip = make_zip(&files(32));
+    let server = Server::start(zip);
+    let env = Env::new();
+    let url = server.url("/archive.zip");
+    let o = env.run_with(
+        &["--yes", &url],
+        &[("HATCHZIP_LINK_CRASH_AT", "checkpoint")],
+    );
+    assert_eq!(o.status.code(), Some(86), "{}", text(&o));
+    let o = env.run(&["--yes", &url]);
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o));
+    let last = server.downloads().pop().unwrap();
+    assert!(
+        last.headers
+            .get("range")
+            .is_some_and(|r| r.starts_with("bytes=") && r != "bytes=0-"),
+        "{last:?}"
+    );
+}
+
+#[test]
+fn an_archive_changed_after_the_download_is_not_extracted() {
+    // In place, same file: only the hash can tell.
+    let zip = make_zip(&files(33));
+    let server = Server::start(zip.clone());
+    let env = Env::new();
+    let url = server.url("/archive.zip");
+    let hash = sha(&zip);
+    std::fs::create_dir_all(&env.dest).unwrap();
+    std::fs::write(env.dest.join("readme.md"), b"mine").unwrap();
+    let o = env.run(&["--yes", "--sha256", &hash, &url]);
+    assert_eq!(o.status.code(), Some(1), "{}", text(&o));
+    assert!(text(&o).contains("already exist"), "{}", text(&o));
+    std::fs::remove_file(env.dest.join("readme.md")).unwrap();
+    let archive = env.dest.join("archive.zip");
+    let mut changed = zip.clone();
+    changed[100] ^= 0xFF;
+    {
+        use std::io::{Seek, SeekFrom};
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&archive)
+            .unwrap();
+        f.seek(SeekFrom::Start(0)).unwrap();
+        f.write_all(&changed).unwrap();
+    }
+    let o = env.run(&["--yes", "--sha256", &hash, &url]);
+    assert_eq!(o.status.code(), Some(1), "{}", text(&o));
+    assert!(
+        text(&o).contains("changed after the download"),
+        "{}",
+        text(&o)
+    );
+    assert!(!env.dest.join("data").exists());
+
+    // Another file under the name: refused without reading it.
+    std::fs::remove_file(&archive).unwrap();
+    std::fs::write(&archive, &zip).unwrap();
+    let o = env.run(&["--yes", "--sha256", &hash, &url]);
+    assert_eq!(o.status.code(), Some(1), "{}", text(&o));
+    assert!(
+        text(&o).contains("replaced by another file"),
+        "{}",
+        text(&o)
+    );
+    assert!(!env.dest.join("data").exists());
+}
+
+#[test]
+fn a_hostile_archive_over_http_writes_nothing_outside() {
+    let mut w = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    w.start_file("../escaped.txt", SimpleFileOptions::default())
+        .unwrap();
+    w.write_all(b"outside").unwrap();
+    let zip = w.finish().unwrap().into_inner();
+    let server = Server::start(zip);
+    let env = Env::new();
+    let o = env.run(&["--yes", &server.url("/archive.zip")]);
+    assert_ne!(o.status.code(), Some(0), "{}", text(&o));
+    assert!(!env.dest.parent().unwrap().join("escaped.txt").exists());
 }

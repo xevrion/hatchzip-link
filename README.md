@@ -2,7 +2,7 @@
 
 `hatchzip-link` extracts an archive from a URL without needing room for both the archive and its contents. It checks whether the result fits before it downloads anything large, downloads with resume, verifies what it downloaded, and then hands the archive to [HatchZip](https://github.com/xevrion/hatchzip)'s engine, which extracts it in place: the archive shrinks as the files come out.
 
-Status: early. Download mode works for every format HatchZip extracts; `--check` reads the full listing of a remote ZIP. Streaming (extracting while downloading) is planned, not built.
+Status: early. Download mode hands the archive to `hatchzip-core`, so it takes every format core extracts in this build (RAR needs `--features rar`); so far only ZIP is tested end to end. `--check` reads the full listing of a remote ZIP. Streaming (extracting while downloading) is planned, not built.
 
 ## How it differs from HatchZip
 
@@ -67,10 +67,11 @@ The format is told from the file's first bytes, never from the URL or `Content-T
 ## Download mode
 
 1. The URL is probed with `HEAD` and a ranged `GET` of the first bytes. The two must agree on the size.
-2. The file name comes from the last part of the URL you typed, reduced to one safe file name. `Content-Disposition` and redirect targets are never used as names.
-3. The archive downloads to `<name>.hatchzip-download` in the output folder. Every 256 MiB it is flushed to disk and progress is recorded.
-4. A dropped connection resumes with `Range` and `If-Range`, guarded by the server's strong `ETag` (or `Last-Modified`). If the file on the server changed, the server sends the whole new file, and `hatchzip-link` starts over only when you confirm (`--yes`). Stopping with Ctrl+C or losing the connection for good keeps the progress; run the same command to continue.
-5. When complete, the byte count is checked against the length the server gave and, with `--sha256`, the hash. Then the file is renamed to `<name>` and handed to `hatchzip-core`, which runs a normal in-place extraction with its own journal, crash safety and checks.
+2. The file name comes from the last part of the URL you typed. If that has none, it comes from the last part of the URL the redirects end at. Either way it is reduced to one safe file name. `Content-Disposition` is never used.
+3. Unless `--keep-archive` or `--yes` is given, you are asked before the download starts whether the archive may be removed as it is extracted. Without a terminal, only `--yes` answers.
+4. The archive downloads to `<name>.hatchzip-download` in the output folder. Every 256 MiB it is flushed to disk and progress is recorded.
+5. A dropped connection resumes with `Range` and `If-Range`, guarded by the server's strong `ETag` (or `Last-Modified`). If the file on the server changed, the server sends the whole new file, and `hatchzip-link` starts over only when you confirm (`--yes`). If its size changed too, the download stops and keeps its progress until you `--forget` it, so the next run checks the new size first. Stopping with Ctrl+C or losing the connection for good keeps the progress; run the same command to continue.
+6. When complete, the byte count is checked against the length the server gave and, with `--sha256`, the hash. Then the file is renamed to `<name>` and handed to `hatchzip-core`, which runs a normal in-place extraction with its own journal, crash safety and checks. The record is saved before the rename, so a crash at that point leaves a record that accepts either name. A later run that finds the archive already downloaded checks it again (same file, same length and, with `--sha256`, the same hash) before core starts on it. Once core has its own journal, its record takes over.
 
 ### Where progress is kept
 
@@ -80,7 +81,9 @@ Progress records live only in your profile folder, never next to the download:
 - macOS: `~/Library/Application Support/HatchZip/link/`
 - Linux: `$XDG_STATE_HOME/hatchzip/link/` (default `~/.local/state/hatchzip/link/`)
 
-A partial download in the output folder that this computer has no record of is refused, not continued: anyone who could write to that folder could have put it there.
+A partial download in the output folder that this computer has no record of is refused, not continued: anyone who could write to that folder could have put it there. The record also holds the file's identity (device and inode, or the Windows volume and file ID), taken when the download was created. The download is reopened without following links, and a file that is a link, has a second name (a hard link) or has another identity is refused before anything is written to it.
+
+The record holds the URL as you typed it, query included, since it is matched on that. It is never printed.
 
 ### Integrity, and what it can't promise
 
@@ -95,7 +98,7 @@ A partial download in the output folder that this computer has no record of is r
 - TLS is [rustls](https://github.com/rustls/rustls) with the operating system's certificate store, so a proxy that uses its own root certificate works as it does in the browser.
 - `HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY` and `NO_PROXY` are honored.
 - The bearer token from `--token-env` is sent only to the host in the URL you typed and dropped on a redirect to any other host, as curl does. It is never written to the progress record or printed. URLs with a user name or password in them are refused.
-- Printed URLs have their query string replaced with `?...`, since signed download links carry their signature there.
+- Printed URLs have their query string replaced with `?...`, since signed download links carry their signature there. Messages that need the URL again say "the same URL" rather than repeating it.
 - The User-Agent is `hatchzip-link/<version>`.
 - No cookies, no custom headers, no file-host link resolvers: a direct link to the archive's bytes, or nothing.
 

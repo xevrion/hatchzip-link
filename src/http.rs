@@ -275,12 +275,14 @@ impl Facts {
 /// the two must agree on the size when both give one.
 pub fn probe(client: &Client, url: &Uri) -> Result<Facts> {
     let identity = ("accept-encoding", "identity".to_string());
-    let head = client.send(true, url, std::slice::from_ref(&identity))?;
-    let head_len = if head.status.is_success() {
-        head.refuse_encoding()?;
-        head.content_length()
-    } else {
-        None
+    // A server that hangs up on HEAD is treated like one that refuses it:
+    // the ranged GET decides.
+    let head_len = match client.send(true, url, std::slice::from_ref(&identity)) {
+        Ok(head) if head.status.is_success() => {
+            head.refuse_encoding()?;
+            head.content_length()
+        }
+        _ => None,
     };
 
     let range = ("range", format!("bytes=0-{}", SNIFF_LEN - 1));
