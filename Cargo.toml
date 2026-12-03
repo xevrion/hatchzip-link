@@ -24,7 +24,7 @@ ctrlc = "3.5.2"
 fs4 = "1.1.1"
 # Exact: core's API changes between 0.1.x releases, so every HatchZip release
 # is a deliberate bump here.
-hatchzip-core = "=0.1.12"
+hatchzip-core = "=0.1.13"
 indicatif = "0.18.6"
 # The crypto provider for ureq's rustls. ring rather than aws-lc-rs, which
 # needs cmake and NASM to build on Windows.

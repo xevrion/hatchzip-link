@@ -563,9 +563,9 @@ checksum = "735eaa21a6a5ffb2e84362faaeb90c05ba8e19797ca30428478cb6ea3a4921bc"
 
 [[package]]
 name = "hatchzip-core"
-version = "0.1.12"
+version = "0.1.13"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e0cec29d41bdbb3010d543949e4a8822dfa3bc5ad34d0048db7b3817234e448d"
+checksum = "df46eca5c51ea93c8a97d4afd06be70740b8d81281163f97be45beb0c96f31b7"
 dependencies = [
  "aes",
  "anyhow",
