@@ -836,6 +836,140 @@ fn an_archive_changed_after_the_download_is_not_extracted() {
     assert!(!env.dest.join("data").exists());
 }
 
+/// Downloads `zip` with a file in the way, so core stops after the download
+/// and leaves the archive and its record for the next run.
+fn download_and_stop(env: &Env, url: &str) {
+    std::fs::create_dir_all(&env.dest).unwrap();
+    std::fs::write(env.dest.join("readme.md"), b"mine").unwrap();
+    let o = env.run(&["--yes", url]);
+    assert_eq!(o.status.code(), Some(1), "{}", text(&o));
+    assert!(text(&o).contains("already exist"), "{}", text(&o));
+    std::fs::remove_file(env.dest.join("readme.md")).unwrap();
+}
+
+fn overwrite_in_place(path: &Path, bytes: &[u8]) {
+    let mut f = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+    f.write_all(bytes).unwrap();
+    f.sync_all().unwrap();
+}
+
+#[test]
+fn a_same_length_edit_in_place_is_refused_without_sha256() {
+    let zip = make_zip(&files(40));
+    let server = Server::start(zip.clone());
+    let env = Env::new();
+    let url = server.url("/archive.zip");
+    download_and_stop(&env, &url);
+    let mut changed = zip.clone();
+    changed[100] ^= 0xFF;
+    overwrite_in_place(&env.dest.join("archive.zip"), &changed);
+    let o = env.run(&["--yes", &url]);
+    assert_eq!(o.status.code(), Some(1), "{}", text(&o));
+    assert!(
+        text(&o).contains("changed after the download"),
+        "{}",
+        text(&o)
+    );
+    assert!(!env.dest.join("data").exists());
+}
+
+#[test]
+fn an_unchanged_rewrite_passes_and_a_recreated_file_with_other_bytes_does_not() {
+    let files = files(41);
+    let zip = make_zip(&files);
+    let server = Server::start(zip.clone());
+    let env = Env::new();
+    let url = server.url("/archive.zip");
+    download_and_stop(&env, &url);
+    let archive = env.dest.join("archive.zip");
+
+    // Same bytes written again: nothing to object to.
+    overwrite_in_place(&archive, &zip);
+
+    // Deleted and recreated with the same length but other bytes. Whether
+    // the file system reuses the inode number or not, it is refused.
+    let mut other = zip.clone();
+    other[200] ^= 0x55;
+    std::fs::remove_file(&archive).unwrap();
+    std::fs::write(&archive, &other).unwrap();
+    let o = env.run(&["--yes", &url]);
+    assert_eq!(o.status.code(), Some(1), "{}", text(&o));
+    assert!(!env.dest.join("data").exists());
+    let t = text(&o);
+    assert!(
+        t.contains("changed after the download") || t.contains("replaced by another file"),
+        "{t}"
+    );
+}
+
+#[test]
+fn a_rewrite_with_the_same_bytes_extracts() {
+    let files = files(42);
+    let zip = make_zip(&files);
+    let server = Server::start(zip.clone());
+    let env = Env::new();
+    let url = server.url("/archive.zip");
+    download_and_stop(&env, &url);
+    overwrite_in_place(&env.dest.join("archive.zip"), &zip);
+    let o = env.run(&["--yes", &url]);
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o));
+    assert_extracted(&env.dest, &files);
+}
+
+#[test]
+fn a_resumed_download_records_the_digest_of_the_whole_file() {
+    let files = files(43);
+    let zip = make_zip(&files);
+    let server = Server::start(zip.clone());
+    let env = Env::new();
+    let url = server.url("/archive.zip");
+    let o = env.run_with(
+        &["--yes", &url],
+        &[("HATCHZIP_LINK_CRASH_AT", "checkpoint")],
+    );
+    assert_eq!(o.status.code(), Some(86), "{}", text(&o));
+    // The resume hashes the kept prefix again, then the new bytes.
+    std::fs::write(env.dest.join("readme.md"), b"mine").unwrap();
+    let o = env.run(&["--yes", &url]);
+    assert_eq!(o.status.code(), Some(1), "{}", text(&o));
+    let rec = std::fs::read_dir(env.state.join("link"))
+        .unwrap()
+        .flatten()
+        .map(|e| std::fs::read(e.path()).unwrap())
+        .next()
+        .unwrap();
+    let rec: serde_json::Value = serde_json::from_slice(&rec).unwrap();
+    assert_eq!(rec["digest"], sha(&zip));
+    let on_disk = std::fs::read(env.dest.join("archive.zip")).unwrap();
+    assert_eq!(sha(&on_disk), sha(&zip));
+    std::fs::remove_file(env.dest.join("readme.md")).unwrap();
+    let o = env.run(&["--yes", &url]);
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o));
+    assert_extracted(&env.dest, &files);
+}
+
+#[test]
+fn a_record_without_a_digest_is_refused() {
+    let zip = make_zip(&files(44));
+    let server = Server::start(zip);
+    let env = Env::new();
+    let url = server.url("/archive.zip");
+    download_and_stop(&env, &url);
+    let path = std::fs::read_dir(env.state.join("link"))
+        .unwrap()
+        .flatten()
+        .next()
+        .unwrap()
+        .path();
+    let mut rec: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    rec.as_object_mut().unwrap().remove("digest");
+    std::fs::write(&path, serde_json::to_vec(&rec).unwrap()).unwrap();
+    let o = env.run(&["--yes", &url]);
+    assert_eq!(o.status.code(), Some(1), "{}", text(&o));
+    assert!(text(&o).contains("no checksum"), "{}", text(&o));
+}
+
 #[test]
 fn a_hostile_archive_over_http_writes_nothing_outside() {
     let mut w = zip::ZipWriter::new(Cursor::new(Vec::new()));

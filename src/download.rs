@@ -142,6 +142,7 @@ pub fn prepare(opts: &Options, facts: &Facts) -> Result<Record> {
         last_modified: facts.last_modified.clone(),
         flushed: 0,
         sha256: opts.sha256.map(str::to_string),
+        digest: None,
         phase: Phase::Downloading,
         file: None,
     })
@@ -214,7 +215,9 @@ struct Download<'a> {
     rec: Record,
     file: File,
     pos: u64,
-    hasher: Option<Sha256>,
+    /// Always on: every download is hashed, so an edit made later in place
+    /// or a file recreated under the same identity can be told apart.
+    hasher: Sha256,
 }
 
 impl Download<'_> {
@@ -243,7 +246,7 @@ impl Download<'_> {
         self.file.set_len(0)?;
         self.file.seek(SeekFrom::Start(0))?;
         self.pos = 0;
-        self.hasher = self.rec.sha256.as_ref().map(|_| Sha256::new());
+        self.hasher = Sha256::new();
         self.checkpoint()
     }
 
@@ -387,9 +390,7 @@ impl Download<'_> {
             self.file
                 .write_all(&buf[..n])
                 .with_context(|| format!("writing {}", self.rec.partial().display()))?;
-            if let Some(h) = &mut self.hasher {
-                h.update(&buf[..n]);
-            }
+            self.hasher.update(&buf[..n]);
             self.pos += n as u64;
             since += n as u64;
             bar.set_position(self.pos);
@@ -454,10 +455,15 @@ pub fn run(
     file.set_len(rec.flushed)?;
 
     let pos = rec.flushed;
-    let hasher = match &rec.sha256 {
-        Some(_) if pos > 0 => Some(hash_prefix(&mut file, &partial, pos)?),
-        Some(_) => Some(Sha256::new()),
-        None => None,
+    // Hasher state can't be saved portably, so a resume hashes the kept
+    // prefix again, through the handle already checked.
+    let hasher = if pos > 0 {
+        if !opts.quiet {
+            eprintln!("Checking the {} kept so far.", hatchzip_core::human(pos));
+        }
+        hash_prefix(&mut file, &partial, pos)?
+    } else {
+        Sha256::new()
     };
     let mut d = Download {
         opts,
@@ -539,20 +545,21 @@ pub fn run(
             forget_hint(opts.dest)
         );
     }
-    if let (Some(want), Some(h)) = (d.rec.sha256.clone(), d.hasher.take()) {
-        let got = hex(&h.finalize());
-        if got != want {
-            bail!(
-                "the download's SHA-256 is {got}, not the {want} given with --sha256. It was \
-                 not extracted and is left at {} for inspection. Run hatchzip-link --forget \
-                 with the same URL and -o {} to delete it",
-                partial.display(),
-                opts.dest.display()
-            );
-        }
+    let got = hex(&d.hasher.clone().finalize());
+    if let Some(want) = d.rec.sha256.clone()
+        && got != want
+    {
+        bail!(
+            "the download's SHA-256 is {got}, not the {want} given with --sha256. It was not \
+             extracted and is left at {} for inspection. Run hatchzip-link --forget with the \
+             same URL and -o {} to delete it",
+            partial.display(),
+            opts.dest.display()
+        );
     }
     drop(d.file);
     let mut rec = d.rec;
+    rec.digest = Some(got);
     // Before the rename, so a crash at it leaves a record that knows the
     // file may be under either name.
     rec.phase = Phase::Renaming;
@@ -610,10 +617,12 @@ pub fn rename(mut rec: Record) -> Result<(PathBuf, Record)> {
 }
 
 /// Checks, before hatchzip-core starts on it, that the archive is still the
-/// file that was downloaded and verified: same file, whole, and with
-/// `rehash`, still matching `--sha256`. Once core has its journal the
-/// archive shrinks as it extracts, and core's own record takes over.
-pub fn verify_archive(rec: &Record, rehash: bool) -> Result<()> {
+/// file that was downloaded: same file, whole, and hashing to the digest
+/// taken while it streamed in. `given` is a `--sha256` from this run; the
+/// digest must match it too, so the person's hash still means "the file I
+/// expected". Once core has its journal the archive shrinks as it
+/// extracts, and core's own record takes over.
+pub fn verify_archive(rec: &Record, given: Option<&str>, quiet: bool) -> Result<()> {
     let archive = rec.archive();
     let Some(mut f) = open_ours(&archive, rec, false)? else {
         bail!(
@@ -632,16 +641,34 @@ pub fn verify_archive(rec: &Record, rehash: bool) -> Result<()> {
             forget_hint(&rec.dir)
         );
     }
-    if rehash && let Some(want) = &rec.sha256 {
-        let got = hex(&hash_prefix(&mut f, &archive, rec.len)?.finalize());
-        if got != *want {
-            bail!(
-                "{}'s SHA-256 is now {got}, not the {want} given with --sha256, so it changed \
-                 after the download. Nothing was extracted. {}",
-                archive.display(),
-                forget_hint(&rec.dir)
-            );
-        }
+    let Some(want) = &rec.digest else {
+        bail!(
+            "this computer has no checksum of {}, so it cannot be checked. Nothing was \
+             extracted. {}",
+            archive.display(),
+            forget_hint(&rec.dir)
+        );
+    };
+    if let Some(given) = given.or(rec.sha256.as_deref())
+        && given != want
+    {
+        bail!(
+            "the download's SHA-256 is {want}, not the {given} given with --sha256. Nothing was \
+             extracted. {}",
+            forget_hint(&rec.dir)
+        );
+    }
+    if !quiet {
+        eprintln!("Checking the download.");
+    }
+    let got = hex(&hash_prefix(&mut f, &archive, rec.len)?.finalize());
+    if got != *want {
+        bail!(
+            "the archive changed after the download ({} no longer matches the SHA-256 taken \
+             while it downloaded). Nothing was extracted. {}",
+            archive.display(),
+            forget_hint(&rec.dir)
+        );
     }
     Ok(())
 }

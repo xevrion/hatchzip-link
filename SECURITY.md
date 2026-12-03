@@ -19,6 +19,7 @@ A problem in extraction itself (paths, links, journals, truncation) is usually i
 - It sends a bearer token only when you name an environment variable with `--token-env`, only to the host in the URL you typed, and never after a redirect to another host. The token is never printed or saved.
 - It takes the file name from the URL you typed; if that has none, from the last segment of the URL the redirects end at, reduced to one safe file name. `Content-Disposition` is never used, and no name is ever used as a path.
 - It trusts only its own records in your profile folder about a partial download, never files found next to it. It reopens a download without following links and refuses one that is a link, a hard link or another file than the one it created.
+- It hashes every download with SHA-256 while it streams in and checks the archive against that digest right before extraction, so a change made to the file after the download is refused. `--sha256` adds a comparison with the hash you expect.
 - Once downloaded, the archive is extracted by `hatchzip-core` with every check HatchZip makes before it touches anything.
 
 ## Threats in scope

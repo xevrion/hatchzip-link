@@ -56,6 +56,12 @@ pub struct Record {
     pub flushed: u64,
     /// The hash the person gave, in lowercase hex.
     pub sha256: Option<String>,
+    /// The SHA-256 of the whole download, hashed as it streamed in and
+    /// saved when it completed. `None` until then. A record from before
+    /// every download was hashed has none either, and is treated as
+    /// unverifiable: Link is unreleased, so there is nothing to migrate.
+    #[serde(default)]
+    pub digest: Option<String>,
     pub phase: Phase,
     /// The download this run created, recorded right after `create_new`
     /// made it. `None` until then.

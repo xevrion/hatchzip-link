@@ -240,9 +240,7 @@ fn run(cli: &Cli) -> Result<u8> {
         if !cli.quiet {
             println!("{} is downloaded; extracting.", rec.archive().display());
         }
-        // The archive sat on disk since the run that downloaded it, so it
-        // is hashed again before core takes it.
-        return finish(&rec, &extract_opts, true);
+        return finish(&rec, &extract_opts, cli.sha256.as_deref());
     }
 
     let facts = http::probe(&client, &url)?;
@@ -315,13 +313,13 @@ fn run(cli: &Cli) -> Result<u8> {
 
     let (_, rec) = download::run(&client, &opts, rec, &STOP)?;
     download::crash_point("handoff");
-    finish(&rec, &extract_opts, false)
+    finish(&rec, &extract_opts, cli.sha256.as_deref())
 }
 
 /// Hands the archive to core. Until core has its own journal, the archive
-/// is checked against the record first; `rehash` hashes it again too.
-fn finish(rec: &Record, opts: &extract::Options, rehash: bool) -> Result<u8> {
-    let check = || download::verify_archive(rec, rehash);
+/// is hashed again and checked against the record first.
+fn finish(rec: &Record, opts: &extract::Options, given: Option<&str>) -> Result<u8> {
+    let check = || download::verify_archive(rec, given, opts.quiet);
     match extract::extract(&rec.archive(), opts, &check, &STOP)? {
         extract::Ended::Extracted => {
             rec.delete()?;

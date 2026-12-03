@@ -45,7 +45,7 @@ The space figures from `--check` are an upper bound for now. Before it extracts 
 | `-o, --output DIR` | Where to extract. The archive is downloaded there too, so it is on the same disk |
 | `--check` | Report only. `--list` adds the entries when the archive's index can be read |
 | `--keep-archive` | Keep the downloaded archive |
-| `--sha256 HEX` | The expected SHA-256, checked before anything is extracted |
+| `--sha256 HEX` | The SHA-256 you expect. Every download is hashed and verified before extraction; this also checks it against your value |
 | `-y, --yes` | Confirm removing the archive during extraction, and starting over when the file on the server changed |
 | `--name NAME` | The local file name, instead of the last part of the URL |
 | `--token-env VAR` | Send the bearer token in environment variable `VAR` |
@@ -71,7 +71,7 @@ The format is told from the file's first bytes, never from the URL or `Content-T
 3. Unless `--keep-archive` or `--yes` is given, you are asked before the download starts whether the archive may be removed as it is extracted. Without a terminal, only `--yes` answers.
 4. The archive downloads to `<name>.hatchzip-download` in the output folder. Every 256 MiB it is flushed to disk and progress is recorded.
 5. A dropped connection resumes with `Range` and `If-Range`, guarded by the server's strong `ETag` (or `Last-Modified`). If the file on the server changed, the server sends the whole new file, and `hatchzip-link` starts over only when you confirm (`--yes`). If its size changed too, the download stops and keeps its progress until you `--forget` it, so the next run checks the new size first. Stopping with Ctrl+C or losing the connection for good keeps the progress; run the same command to continue.
-6. When complete, the byte count is checked against the length the server gave and, with `--sha256`, the hash. Then the file is renamed to `<name>` and handed to `hatchzip-core`, which runs a normal in-place extraction with its own journal, crash safety and checks. The record is saved before the rename, so a crash at that point leaves a record that accepts either name. A later run that finds the archive already downloaded checks it again (same file, same length and, with `--sha256`, the same hash) before core starts on it. Once core has its own journal, its record takes over.
+6. When complete, the byte count is checked against the length the server gave, and, with `--sha256`, the SHA-256 computed while the file downloaded is compared with yours. Then the file is renamed to `<name>` and handed to `hatchzip-core`, which runs a normal in-place extraction with its own journal, crash safety and checks. The record is saved before the rename, so a crash at that point leaves a record that accepts either name. Every download is hashed with SHA-256 as it streams in (a resume hashes the kept part again first), and the digest is saved in the record. Before core starts on the archive, in the same run or a later one, it is read once more and must be the same file, the same length and the same digest, so an edit in place or a file put under the same name is refused ("Checking the download"). A record without a digest is refused. Once core has its own journal, its record takes over.
 
 ### Where progress is kept
 
@@ -81,7 +81,7 @@ Progress records live only in your profile folder, never next to the download:
 - macOS: `~/Library/Application Support/HatchZip/link/`
 - Linux: `$XDG_STATE_HOME/hatchzip/link/` (default `~/.local/state/hatchzip/link/`)
 
-A partial download in the output folder that this computer has no record of is refused, not continued: anyone who could write to that folder could have put it there. The record also holds the file's identity (device and inode, or the Windows volume and file ID), taken when the download was created. The download is reopened without following links, and a file that is a link, has a second name (a hard link) or has another identity is refused before anything is written to it. Operating systems may give a deleted file's number to the next file created, so the identity stops a swap made by renaming another file over the download but cannot tell a file deleted and recreated with the same number; only `--sha256` covers that, along with in-place edits.
+A partial download in the output folder that this computer has no record of is refused, not continued: anyone who could write to that folder could have put it there. The record also holds the file's identity (device and inode, or the Windows volume and file ID), taken when the download was created. The download is reopened without following links, and a file that is a link, has a second name (a hard link) or has another identity is refused before anything is written to it. Operating systems may give a deleted file's number to the next file created, so the identity stops a swap made by renaming another file over the download but cannot tell a file deleted and recreated with the same number; the SHA-256 check before extraction covers that, along with in-place edits.
 
 The record holds the URL as you typed it, query included, since it is matched on that. It is never printed.
 
@@ -90,7 +90,7 @@ The record holds the URL as you typed it, query included, since it is matched on
 - Responses with any `Content-Encoding` are refused, since a compressed transfer changes the length and breaks ranges. `Accept-Encoding: identity` is always sent.
 - More bytes than a response promised stop the download; fewer means the connection dropped, and it resumes.
 - After extraction starts, the archive's own checks run as always (CRC-32 per ZIP entry, xz and zstd checksums, gzip CRC and length, 7z CRCs).
-- Without `--sha256`, a server that sends different bytes under the same length and `ETag` is not detected until an archive checksum fails. Pass `--sha256` when the publisher gives one.
+- Every download is verified with SHA-256 before extraction, which catches changes made to the file on this computer after the download. Without `--sha256`, the digest is of whatever the server sent, so a server that sends different bytes under the same length and `ETag` is not detected until an archive checksum fails. Pass `--sha256` when the publisher gives one: it makes the check mean "this is the file I expected".
 
 ## Network behavior
 
