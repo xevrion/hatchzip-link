@@ -3,11 +3,14 @@ name: release
 # Pushing a tag like v0.1.0 builds every download and publishes them as a
 # GitHub release, with the notes in .github/release-notes/<tag>.md.
 #
-# Run by hand on a branch, it's a dry run: everything is built and smoke
-# tested, but nothing is published.
+# Run by hand on a branch, or by a pull request that changes this file, it's
+# a dry run: everything is built and smoke tested, but nothing is published.
+# (A workflow can only be started by hand once it is on the default branch.)
 on:
   push:
     tags: ['v*']
+  pull_request:
+    paths: ['.github/workflows/release.yml']
   workflow_dispatch:
 
 env:
