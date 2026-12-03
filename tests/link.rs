@@ -819,9 +819,13 @@ fn an_archive_changed_after_the_download_is_not_extracted() {
     );
     assert!(!env.dest.join("data").exists());
 
-    // Another file under the name: refused without reading it.
-    std::fs::remove_file(&archive).unwrap();
-    std::fs::write(&archive, &zip).unwrap();
+    // Another file under the name: refused without reading it. It is made
+    // while the first still exists and renamed over it: after a delete,
+    // Linux file systems hand the freed inode number to the next new file,
+    // which would leave the two with the same identity.
+    let other = env.dest.join("other.tmp");
+    std::fs::write(&other, &zip).unwrap();
+    std::fs::rename(&other, &archive).unwrap();
     let o = env.run(&["--yes", "--sha256", &hash, &url]);
     assert_eq!(o.status.code(), Some(1), "{}", text(&o));
     assert!(

@@ -81,7 +81,7 @@ Progress records live only in your profile folder, never next to the download:
 - macOS: `~/Library/Application Support/HatchZip/link/`
 - Linux: `$XDG_STATE_HOME/hatchzip/link/` (default `~/.local/state/hatchzip/link/`)
 
-A partial download in the output folder that this computer has no record of is refused, not continued: anyone who could write to that folder could have put it there. The record also holds the file's identity (device and inode, or the Windows volume and file ID), taken when the download was created. The download is reopened without following links, and a file that is a link, has a second name (a hard link) or has another identity is refused before anything is written to it.
+A partial download in the output folder that this computer has no record of is refused, not continued: anyone who could write to that folder could have put it there. The record also holds the file's identity (device and inode, or the Windows volume and file ID), taken when the download was created. The download is reopened without following links, and a file that is a link, has a second name (a hard link) or has another identity is refused before anything is written to it. Operating systems may give a deleted file's number to the next file created, so the identity stops a swap made by renaming another file over the download but cannot tell a file deleted and recreated with the same number; only `--sha256` covers that, along with in-place edits.
 
 The record holds the URL as you typed it, query included, since it is matched on that. It is never printed.
 
