@@ -10,6 +10,23 @@ HatchZip makes no network connections. It has no networking code and no networki
 
 If you already have the archive on disk, use `hatchzip`. If it is still on a server, `hatchzip-link` saves you from needing space for the archive and a full copy of its contents at the same time.
 
+## Install
+
+From crates.io, with a Rust toolchain:
+
+```sh
+cargo install hatchzip-link
+```
+
+Or download a build from the [releases page](https://github.com/xevrion/hatchzip-link/releases): `hatchzip-link-x86_64-linux.tar.gz`, `hatchzip-link-aarch64-linux.tar.gz`, `hatchzip-link-x86_64-macos.tar.gz`, `hatchzip-link-aarch64-macos.tar.gz` or `hatchzip-link-x86_64-windows.zip`. Each has a `.sha256` file next to it. Check the download before unpacking it:
+
+```sh
+sha256sum -c hatchzip-link-aarch64-macos.tar.gz.sha256   # shasum -a 256 -c on macOS
+gh attestation verify hatchzip-link-aarch64-macos.tar.gz --repo xevrion/hatchzip-link
+```
+
+The attestation shows the file was built by this repository's release workflow. The macOS binaries are not signed or notarized. A binary fetched with `curl` or `gh release download`, or built by `cargo install`, is not quarantined and runs as it is. One downloaded in a browser may need `xattr -d com.apple.quarantine hatchzip-link` first. The release builds have RAR support off.
+
 ## Usage
 
 ```sh
