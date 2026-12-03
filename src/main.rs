@@ -297,6 +297,21 @@ fn run(cli: &Cli) -> Result<u8> {
         );
     }
 
+    if let Ok(Some(l)) = &listing
+        && !early_check_skipped()
+    {
+        let found = check::existing(l, &dest);
+        if let Some(first) = found.first() {
+            bail!(
+                "{} files the archive would write already exist in {}, such as {}. Nothing was \
+                 downloaded; move or delete them, or extract into another folder with -o",
+                found.len(),
+                dest.display(),
+                first.display()
+            );
+        }
+    }
+
     // Asked now rather than after a long download that a script without
     // --yes would then fail at.
     if !cli.keep_archive {
@@ -314,6 +329,12 @@ fn run(cli: &Cli) -> Result<u8> {
     let (_, rec) = download::run(&client, &opts, rec, &STOP)?;
     download::crash_point("handoff");
     finish(&rec, &extract_opts, cli.sha256.as_deref())
+}
+
+/// Test knob: lets a run past the early check, so the tests can still reach
+/// core's own refusal after a download.
+fn early_check_skipped() -> bool {
+    cfg!(debug_assertions) && std::env::var_os("HATCHZIP_LINK_SKIP_EARLY_CHECK").is_some()
 }
 
 /// Hands the archive to core. Until core has its own journal, the archive

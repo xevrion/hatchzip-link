@@ -31,9 +31,8 @@ hatchzip-link --forget https://example.org/data.zip -o ~/data
 ```
 hatchzip-x86_64-windows.zip  ZIP, 6 entries (6 files), 2.8 MB to download, 6.6 MB extracted
 Destination /Users/me/out has 653.4 GB free.
-  Download, then extract in place:     fits, needs about 9.4 MB
-  Download, then keep the archive:     fits, needs about 9.4 MB
-  (2.0 GB kept free, --keep-free)
+  Download, then extract in place:     fits: needs about 9.4 MB plus 2.0 GB kept free
+  Download, then keep the archive:     fits: needs about 9.4 MB plus 2.0 GB kept free
 Server supports resuming (Range, strong ETag).
 Final URL: https://release-assets.githubusercontent.com/github-production-release-asset/...?...
 ```

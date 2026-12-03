@@ -1,7 +1,7 @@
 //! `--check`: what the server says about the file, what the archive's index
 //! says about its contents, and whether that fits on the destination disk.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use hatchzip_core::human;
@@ -106,6 +106,53 @@ pub fn index(client: &Client, facts: &Facts) -> Result<Option<Listing>> {
     zipdir::list(&mut remote).map(Some)
 }
 
+/// One line of verdict. `need` is the space the download and extraction use;
+/// the reserve is added on top, so both are named and the shortfall is
+/// measured against the disk's free space.
+pub fn verdict(need: u64, keep_free: u64, free: u64) -> String {
+    let reserve = if keep_free > 0 {
+        format!(" plus {} kept free", human(keep_free))
+    } else {
+        String::new()
+    };
+    let total = need.saturating_add(keep_free);
+    if total <= free {
+        format!("fits: needs about {}{reserve}", human(need))
+    } else {
+        format!(
+            "does not fit: needs about {}{reserve}, {} more than this disk has",
+            human(need),
+            human(total - free)
+        )
+    }
+}
+
+/// Files the archive would write that already exist in `dest`, relative to
+/// it, found from the listing before anything is downloaded. Core's own
+/// check, which runs after the download, stays the authority: it asks the
+/// file system the same question with its own path rules, so a name this
+/// skips (unsafe or odd) is still caught there.
+pub fn existing(listing: &Listing, dest: &Path) -> Vec<PathBuf> {
+    if !dest.exists() {
+        return Vec::new();
+    }
+    listing
+        .entries
+        .iter()
+        .filter(|e| !e.dir)
+        .filter_map(|e| {
+            let rel: PathBuf = e.name.split('/').filter(|c| !c.is_empty()).collect();
+            let plain = rel
+                .components()
+                .all(|c| matches!(c, std::path::Component::Normal(_)));
+            (plain && !rel.as_os_str().is_empty()).then_some(rel)
+        })
+        // The file system folds case and normalizes names its own way, so
+        // asking it is the same rule core applies.
+        .filter(|rel| std::fs::symlink_metadata(dest.join(rel)).is_ok_and(|m| !m.is_dir()))
+        .collect()
+}
+
 fn plural(n: usize, one: &str, many: &str) -> String {
     format!("{n} {}", if n == 1 { one } else { many })
 }
@@ -166,18 +213,7 @@ pub fn show(
         dest.display(),
         human(fit.free)
     );
-    let verdict = |need: u64| {
-        let total = need.saturating_add(fit.keep_free);
-        if total <= fit.free {
-            format!("fits, needs about {}", human(need))
-        } else {
-            format!(
-                "does not fit, needs about {} ({} more)",
-                human(need),
-                human(total - fit.free)
-            )
-        }
-    };
+    let verdict = |need: u64| verdict(need, fit.keep_free, fit.free);
     match (fit.in_place, fit.kept) {
         (Some(a), Some(b)) => {
             println!("  Download, then extract in place:     {}", verdict(a));
@@ -190,9 +226,6 @@ pub fn show(
             );
             println!("  HatchZip checks the space again before it extracts anything.");
         }
-    }
-    if fit.keep_free > 0 {
-        println!("  ({} kept free, --keep-free)", human(fit.keep_free));
     }
     if facts.ranges && facts.strong_etag().is_some() {
         println!("Server supports resuming (Range, strong ETag).");
@@ -217,6 +250,56 @@ pub fn show(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn verdict_names_the_reserve_and_the_shortfall() {
+        const MB: u64 = 1_000_000;
+        assert_eq!(
+            verdict(55_800_000, 50 * MB, 1000 * MB),
+            "fits: needs about 55.8 MB plus 50.0 MB kept free"
+        );
+        assert_eq!(
+            verdict(55_800_000, 0, 1000 * MB),
+            "fits: needs about 55.8 MB"
+        );
+        // 1.6 GB + 2.0 GB reserve against 0.8 GB free: 2.8 GB short.
+        assert_eq!(
+            verdict(1600 * MB, 2000 * MB, 800 * MB),
+            "does not fit: needs about 1.6 GB plus 2.0 GB kept free, 2.8 GB more than this disk has"
+        );
+        assert_eq!(
+            verdict(900 * MB, 0, 800 * MB),
+            "does not fit: needs about 900.0 MB, 100.0 MB more than this disk has"
+        );
+        // Exactly enough fits.
+        assert!(verdict(750 * MB, 50 * MB, 800 * MB).starts_with("fits"));
+    }
+
+    #[test]
+    fn existing_finds_files_but_not_folders() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("a/b")).unwrap();
+        std::fs::write(dir.path().join("a/x.txt"), b"1").unwrap();
+        let entry = |name: &str, dir: bool| zipdir::Entry {
+            name: name.into(),
+            size: 1,
+            compressed: 1,
+            dir,
+            encrypted: false,
+        };
+        let l = Listing {
+            entries: vec![
+                entry("a/", true),
+                entry("a/b", false),
+                entry("a/x.txt", false),
+                entry("a/y.txt", false),
+                entry("../a/x.txt", false),
+            ],
+            zip64: false,
+        };
+        assert_eq!(existing(&l, dir.path()), vec![PathBuf::from("a/x.txt")]);
+        assert!(existing(&l, &dir.path().join("none")).is_empty());
+    }
 
     #[test]
     fn sniffs() {

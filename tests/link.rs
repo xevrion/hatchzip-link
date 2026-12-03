@@ -113,6 +113,10 @@ impl Env {
     }
 }
 
+/// Lets a run past the early check, to reach core's own refusal after a
+/// download.
+const SKIP: &[(&str, &str)] = &[("HATCHZIP_LINK_SKIP_EARLY_CHECK", "1")];
+
 fn text(o: &Output) -> String {
     format!(
         "status {:?}\nstdout:\n{}\nstderr:\n{}",
@@ -173,7 +177,49 @@ fn check_says_when_it_does_not_fit() {
         .output()
         .unwrap();
     assert_eq!(o.status.code(), Some(3), "{}", text(&o));
-    assert!(text(&o).contains("does not fit"), "{}", text(&o));
+    let out = text(&o);
+    assert!(out.contains("does not fit: needs about "), "{out}");
+    assert!(out.contains(" kept free, "), "{out}");
+    assert!(out.contains(" more than this disk has"), "{out}");
+    assert!(!out.contains("--keep-free)"), "{out}");
+}
+
+#[test]
+fn check_says_when_it_fits() {
+    let server = Server::start(make_zip(&files(2)));
+    let env = Env::new();
+    let o = env.run(&["--check", &server.url("/archive.zip")]);
+    // The test runs with --keep-free 0.
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o));
+    let out = text(&o);
+    assert_eq!(out.matches("fits: needs about ").count(), 2, "{out}");
+    assert!(!out.contains("kept free"), "{out}");
+}
+
+#[test]
+fn existing_files_are_refused_before_anything_is_downloaded() {
+    let server = Server::start(make_zip(&files(5)));
+    let env = Env::new();
+    std::fs::create_dir_all(&env.dest).unwrap();
+    std::fs::write(env.dest.join("readme.md"), b"mine").unwrap();
+    let o = env.run(&["--yes", &server.url("/archive.zip")]);
+    assert_eq!(o.status.code(), Some(1), "{}", text(&o));
+    let out = text(&o);
+    assert!(
+        out.contains("1 files the archive would write already exist"),
+        "{out}"
+    );
+    assert!(out.contains("such as readme.md"), "{out}");
+    assert!(out.contains("Nothing was downloaded"), "{out}");
+    assert!(
+        server.downloads().is_empty(),
+        "only the probe and index ranges: {:?}",
+        server.seen()
+    );
+    assert!(!env.dest.join("archive.zip").exists());
+    assert!(!env.partial().exists());
+    assert_eq!(env.records(), 0);
+    assert_eq!(std::fs::read(env.dest.join("readme.md")).unwrap(), b"mine");
 }
 
 #[test]
@@ -438,7 +484,7 @@ fn a_finished_download_is_extracted_on_the_next_run_without_downloading_again() 
     // A file the archive would replace stops core after the download.
     std::fs::create_dir_all(&env.dest).unwrap();
     std::fs::write(env.dest.join("readme.md"), b"mine").unwrap();
-    let o = env.run(&["--yes", &url]);
+    let o = env.run_with(&["--yes", &url], SKIP);
     assert_eq!(o.status.code(), Some(1), "{}", text(&o));
     assert!(text(&o).contains("already exist"), "{}", text(&o));
     assert!(env.dest.join("archive.zip").exists());
@@ -794,7 +840,7 @@ fn an_archive_changed_after_the_download_is_not_extracted() {
     let hash = sha(&zip);
     std::fs::create_dir_all(&env.dest).unwrap();
     std::fs::write(env.dest.join("readme.md"), b"mine").unwrap();
-    let o = env.run(&["--yes", "--sha256", &hash, &url]);
+    let o = env.run_with(&["--yes", "--sha256", &hash, &url], SKIP);
     assert_eq!(o.status.code(), Some(1), "{}", text(&o));
     assert!(text(&o).contains("already exist"), "{}", text(&o));
     std::fs::remove_file(env.dest.join("readme.md")).unwrap();
@@ -841,7 +887,7 @@ fn an_archive_changed_after_the_download_is_not_extracted() {
 fn download_and_stop(env: &Env, url: &str) {
     std::fs::create_dir_all(&env.dest).unwrap();
     std::fs::write(env.dest.join("readme.md"), b"mine").unwrap();
-    let o = env.run(&["--yes", url]);
+    let o = env.run_with(&["--yes", url], SKIP);
     assert_eq!(o.status.code(), Some(1), "{}", text(&o));
     assert!(text(&o).contains("already exist"), "{}", text(&o));
     std::fs::remove_file(env.dest.join("readme.md")).unwrap();
@@ -930,7 +976,7 @@ fn a_resumed_download_records_the_digest_of_the_whole_file() {
     assert_eq!(o.status.code(), Some(86), "{}", text(&o));
     // The resume hashes the kept prefix again, then the new bytes.
     std::fs::write(env.dest.join("readme.md"), b"mine").unwrap();
-    let o = env.run(&["--yes", &url]);
+    let o = env.run_with(&["--yes", &url], SKIP);
     assert_eq!(o.status.code(), Some(1), "{}", text(&o));
     let rec = std::fs::read_dir(env.state.join("link"))
         .unwrap()
