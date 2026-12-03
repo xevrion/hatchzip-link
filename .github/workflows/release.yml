@@ -1,0 +1,158 @@
+name: release
+
+# Pushing a tag like v0.1.0 builds every download and publishes them as a
+# GitHub release, with the notes in .github/release-notes/<tag>.md.
+#
+# Run by hand on a branch, or by a pull request that changes this file, it's
+# a dry run: everything is built and smoke tested, but nothing is published.
+# (A workflow can only be started by hand once it is on the default branch.)
+on:
+  push:
+    tags: ['v*']
+  pull_request:
+    paths: ['.github/workflows/release.yml']
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+permissions:
+  contents: read
+
+jobs:
+  # A tag has to name the version in Cargo.toml, so a mistyped tag can't
+  # publish files that say another version.
+  verify:
+    name: verify tag
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
+          if [ "$TAG" != "v$version" ]; then
+            echo "tag $TAG does not match Cargo.toml version $version" >&2
+            exit 1
+          fi
+          test -f ".github/release-notes/$TAG.md" || { echo "missing .github/release-notes/$TAG.md" >&2; exit 1; }
+
+  # Linux builds on the oldest runner image offered, so the glibc it needs
+  # is as old as possible. RAR is off: no C++ source is compiled.
+  build:
+    name: ${{ matrix.short }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - short: x86_64-linux
+            target: x86_64-unknown-linux-gnu
+            os: ubuntu-22.04
+          - short: aarch64-linux
+            target: aarch64-unknown-linux-gnu
+            os: ubuntu-22.04-arm
+          - short: x86_64-macos
+            target: x86_64-apple-darwin
+            os: macos-15
+          - short: aarch64-macos
+            target: aarch64-apple-darwin
+            os: macos-15
+          - short: x86_64-windows
+            target: x86_64-pc-windows-msvc
+            os: windows-2025
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: build
+        run: |
+          rustup target add "${{ matrix.target }}"
+          cargo build --release --locked --target "${{ matrix.target }}"
+      # Every target but the Intel Mac runs here: that one runs under
+      # Rosetta on the Arm runner.
+      - name: smoke test
+        run: |
+          exe=target/${{ matrix.target }}/release/hatchzip-link
+          [ "${{ runner.os }}" = Windows ] && exe="$exe.exe"
+          "$exe" --version | tee version.txt
+          grep -q "hatchzip-link $(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)" version.txt
+          "$exe" --help > /dev/null
+      - name: package
+        run: |
+          name=hatchzip-link-${{ matrix.short }}
+          mkdir -p "dist" "$name"
+          if [ "${{ runner.os }}" = Windows ]; then
+            cp "target/${{ matrix.target }}/release/hatchzip-link.exe" "$name/"
+          else
+            cp "target/${{ matrix.target }}/release/hatchzip-link" "$name/"
+          fi
+          cp README.md LICENSE LICENSE-APACHE "$name/"
+          if [ "${{ runner.os }}" = Windows ]; then
+            7z a -tzip "dist/$name.zip" "$name" > /dev/null
+            file="$name.zip"
+          else
+            tar -czf "dist/$name.tar.gz" "$name"
+            file="$name.tar.gz"
+          fi
+          (cd dist && sha256sum "$file" > "$file.sha256" && cat "$file.sha256")
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ matrix.short }}
+          path: dist/*
+          if-no-files-found: error
+
+  publish:
+    needs: [verify, build]
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      # Signed build provenance: anyone can check that a download was built
+      # by this workflow from this repository, with
+      # `gh attestation verify <file> --repo xevrion/hatchzip-link`.
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: dist
+          merge-multiple: true
+      - id: provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: dist/*
+      - name: publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+          BUNDLE: ${{ steps.provenance.outputs.bundle-path }}
+        run: |
+          # The provenance as a file next to the downloads too, for checking
+          # offline: gh attestation verify <file> --bundle <it> --repo xevrion/hatchzip-link
+          cp "$BUNDLE" "dist/hatchzip-link-$TAG.intoto.jsonl"
+          ls -l dist
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            have=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name')
+            for f in dist/*; do
+              if grep -qxF "$(basename "$f")" <<< "$have"; then
+                echo "kept: $(basename "$f") is already published"
+              else
+                gh release upload "$TAG" "$f" --repo "$GITHUB_REPOSITORY"
+              fi
+            done
+          else
+            gh release create "$TAG" dist/* --notes-file ".github/release-notes/$TAG.md" --title "hatchzip-link $TAG" --repo "$GITHUB_REPOSITORY"
+          fi

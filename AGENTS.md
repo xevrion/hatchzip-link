@@ -10,7 +10,8 @@
 - A partial download is continued only when this computer's record names it. Files next to it prove nothing.
 - Never use a server-provided name as a path. Never follow a link when creating the download.
 - Every response's length and range are checked before its bytes are written. `Content-Encoding` is refused.
-- The token goes only to the typed URL's origin. URLs are printed without their query.
+- The token goes only to the typed URL's origin. URLs are printed without their query, and messages say "the same URL" instead of echoing the typed one. Only the record in the profile folder keeps the typed URL whole, since records are matched on it.
+- A download or archive is reopened through `platform::open_no_follow` and checked against the file identity in the record, never by path alone.
 - One HTTP client (ureq), rustls with ring, the OS certificate store. `deny.toml` enforces it; a new network crate needs a reason there.
 - No change here may require a network dependency in `hatchzip-core`. Anything core needs is pure parsing or planning, proposed in HatchZip's repository.
 - Tests talk only to the in-process server in `tests/server`, never to the internet.

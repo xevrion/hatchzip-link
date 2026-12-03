@@ -1,0 +1,60 @@
+[package]
+name = "hatchzip-link"
+description = "Check whether an archive at a URL fits before downloading it, then download it with resume and extract it in place with hatchzip-core."
+version = "0.1.0"
+edition = "2024"
+# hatchzip-core's own minimum.
+rust-version = "1.93"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/xevrion/hatchzip-link"
+homepage = "https://hatchzip.dev"
+keywords = ["zip", "download", "extract", "archive", "disk-space"]
+categories = ["command-line-utilities", "compression"]
+
+[features]
+default = []
+# RAR support compiles UnRAR's C++ source under its own license. Off by
+# default; see the README before turning it on.
+rar = ["hatchzip-core/rar"]
+
+[dependencies]
+anyhow = "1.0.104"
+clap = { version = "4.6.10", features = ["derive"] }
+ctrlc = "3.5.2"
+fs4 = "1.1.1"
+# Exact: core's API changes between 0.1.x releases, so every HatchZip release
+# is a deliberate bump here.
+hatchzip-core = "=0.1.13"
+indicatif = "0.18.6"
+# The crypto provider for ureq's rustls. ring rather than aws-lc-rs, which
+# needs cmake and NASM to build on Windows.
+rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+sha2 = "0.11.3"
+# Blocking HTTP/1.1 with rustls, no async runtime. No default features: gzip
+# would decode Content-Encoding behind our back, and the bundled webpki roots
+# are replaced by the operating system's store through the platform verifier.
+ureq = { version = "3.5.2", default-features = false, features = ["rustls-no-provider", "platform-verifier", "socks-proxy"] }
+
+# O_NOFOLLOW for reopening a download, so a link put in its place is refused.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2.191"
+
+# The file ID and link count of an open download, which std does not expose
+# on stable Rust.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
+
+[dev-dependencies]
+tempfile = "3.27.0"
+zip = { version = "9", default-features = false, features = ["deflate"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
+
+# Decompression in an unoptimised build drags the tests.
+[profile.dev.package."*"]
+opt-level = 2
