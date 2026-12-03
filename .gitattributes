@@ -1,0 +1,6 @@
+# Normalise line endings so a Windows checkout doesn't produce a diff in every
+# file, and rustfmt's check doesn't fail on CRLF.
+* text=auto eol=lf
+
+# Generated. Collapsed in pull request diffs and excluded from language stats.
+Cargo.lock linguist-generated=true -diff
