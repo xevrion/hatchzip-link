@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Report a security problem
+    url: https://github.com/xevrion/hatchzip-link/security/advisories/new
+    about: Please report vulnerabilities privately rather than in a public issue. See SECURITY.md.
+  - name: Problem extracting after the download finished
+    url: https://github.com/xevrion/hatchzip/issues/new/choose
+    about: Once the archive is on disk, extraction is done by HatchZip's engine. Report those problems in the HatchZip repository.
