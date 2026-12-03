@@ -678,8 +678,12 @@ fn refuses_planted_partial(seed: u32, plant: impl FnOnce(&Path, &Path), why: &st
     let victim = env.state.parent().unwrap().join("victim.bin");
     let precious = noise(200_000, seed + 100);
     std::fs::write(&victim, &precious).unwrap();
-    std::fs::remove_file(env.partial()).unwrap();
-    plant(&victim, &env.partial());
+    // Made while the partial still exists and renamed over it: after a
+    // delete, Linux file systems hand the freed inode number to the next
+    // new file, which would leave the two with the same identity.
+    let planted = env.dest.join("planted.tmp");
+    plant(&victim, &planted);
+    std::fs::rename(&planted, env.partial()).unwrap();
 
     let o = env.run(&["--yes", &url]);
     assert_eq!(o.status.code(), Some(1), "{}", text(&o));
