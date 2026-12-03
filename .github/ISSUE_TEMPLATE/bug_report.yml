@@ -1,0 +1,94 @@
+name: Bug report
+description: Report a failed check, download, resume or hand-off
+labels: ['bug', 'triage']
+body:
+  - type: markdown
+    attributes:
+      value: |
+        > [!IMPORTANT]
+        > Remove anything secret before you paste. Signed download links carry
+        > their signature in the query string, so paste the URL without it, and
+        > never paste a token. hatchzip-link prints URLs with the query already
+        > replaced by `?...`.
+
+        If a download stopped partway, keep the partial `.hatchzip-download`
+        file and run the same command again: it continues from where it stopped.
+        `--forget` throws that progress away.
+
+  - type: textarea
+    id: what
+    attributes:
+      label: Description
+      description: What you did, what you expected to happen, and what happened instead.
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: hatchzip-link version
+      description: Output of `hatchzip-link --version`.
+      placeholder: hatchzip-link 0.1.0
+    validations:
+      required: true
+
+  - type: input
+    id: os
+    attributes:
+      label: Operating system and version
+      placeholder: Ubuntu 24.04, Windows 11 24H2, macOS 15.3
+    validations:
+      required: true
+
+  - type: input
+    id: url-type
+    attributes:
+      label: What kind of URL
+      description: The host's kind and the URL's shape, with no secrets. Signed or not, redirected or not, https or http.
+      placeholder: Release asset on GitHub, redirects to a signed storage link; no proxy
+    validations:
+      required: true
+
+  - type: input
+    id: command
+    attributes:
+      label: The exact command
+      description: With the URL's query and any token removed.
+      placeholder: hatchzip-link https://example.org/data.zip -o /mnt/data
+    validations:
+      required: true
+
+  - type: textarea
+    id: check
+    attributes:
+      label: Output of `--check`
+      description: Run the same command with `--check` added and paste everything it printed.
+      render: text
+    validations:
+      required: true
+
+  - type: textarea
+    id: output
+    attributes:
+      label: Full output of the failing run
+      description: Everything the command printed, from the start of the run.
+      render: text
+    validations:
+      required: true
+
+  - type: dropdown
+    id: interrupted
+    attributes:
+      label: Was the run interrupted or resumed?
+      options:
+        - No, it ran in one go
+        - It was interrupted (connection lost, Ctrl+C, crash) and not resumed yet
+        - It was interrupted and then resumed
+    validations:
+      required: true
+
+  - type: textarea
+    id: extra
+    attributes:
+      label: Additional context
+      description: Anything else, such as a proxy in use or how much free space the disk had.

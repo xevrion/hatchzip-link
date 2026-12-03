@@ -1,8 +1,46 @@
-# HatchZip Link
+<h1 align="center">HatchZip Link</h1>
+
+<p align="center">
+  Extract an archive from a URL without room for both the archive and its contents.<br>
+  Part of <a href="https://hatchzip.dev">HatchZip</a>.
+</p>
+
+<h4 align="center">
+  <a href="https://hatchzip.dev">hatchzip.dev</a> |
+  <a href="#install">Install</a> |
+  <a href="#usage">Usage</a> |
+  <a href="docs/how-it-works.md">How it works</a> |
+  <a href="#security">Security</a> |
+  <a href="CONTRIBUTING.md">Contributing</a>
+</h4>
+
+<p align="center">
+  <a href="https://github.com/xevrion/hatchzip-link/actions/workflows/ci.yml"><img src="https://github.com/xevrion/hatchzip-link/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
+  <a href="https://github.com/xevrion/hatchzip-link/releases"><img src="https://img.shields.io/github/v/release/xevrion/hatchzip-link" alt="Latest release" /></a>
+  <a href="https://crates.io/crates/hatchzip-link"><img src="https://img.shields.io/crates/v/hatchzip-link.svg" alt="hatchzip-link on crates.io" /></a>
+  <a href="https://scorecard.dev/viewer/?uri=github.com/xevrion/hatchzip-link"><img src="https://api.scorecard.dev/projects/github.com/xevrion/hatchzip-link/badge" alt="OpenSSF Scorecard" /></a>
+  <a href="#license"><img src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg" alt="MIT or Apache-2.0 licensed" /></a>
+</p>
 
 `hatchzip-link` extracts an archive from a URL without needing room for both the archive and its contents. It checks whether the result fits before it downloads anything large, downloads with resume, verifies what it downloaded, and then hands the archive to [HatchZip](https://github.com/xevrion/hatchzip)'s engine, which extracts it in place: the archive shrinks as the files come out.
 
+`hatchzip-link` is part of [HatchZip](https://hatchzip.dev), a free, open-source archive extractor. This tool is the network side of it, so HatchZip itself can stay free of networking code.
+
 Status: early. Download mode hands the archive to `hatchzip-core`, so it takes every format core extracts in this build (RAR needs `--features rar`); so far only ZIP is tested end to end. `--check` reads the full listing of a remote ZIP. Streaming (extracting while downloading) is planned, not built.
+
+## Contents
+
+- [How it differs from HatchZip](#how-it-differs-from-hatchzip)
+- [Install](#install)
+- [Usage](#usage)
+- [What `--check` can tell before downloading](#what---check-can-tell-before-downloading)
+- [Download mode](#download-mode)
+- [Network behavior](#network-behavior)
+- [Security](#security)
+- [Building](#building)
+- [Contributing](#contributing)
+- [Prior art](#prior-art)
+- [License](#license)
 
 ## How it differs from HatchZip
 
@@ -118,7 +156,10 @@ The record holds the URL as you typed it, query included, since it is matched on
 - The User-Agent is `hatchzip-link/<version>`.
 - No cookies, no custom headers, no file-host link resolvers: a direct link to the archive's bytes, or nothing.
 
-See [SECURITY.md](SECURITY.md) for what the program connects to.
+
+## Security
+
+[SECURITY.md](SECURITY.md) lists what the program connects to and what it never does, and how to report a vulnerability privately. [How it works](docs/how-it-works.md) describes the checks between the download and the extraction.
 
 ## Building
 
@@ -127,6 +168,10 @@ cargo build --release
 ```
 
 Rust 1.95 (pinned in `rust-toolchain.toml`). RAR support is off by default: `--features rar` compiles UnRAR's C++ source, which is under its own license. A build with that feature must ship UnRAR's license text with it; HatchZip's repository has it as `LICENSE-UNRAR`.
+
+## Contributing
+
+[CONTRIBUTING.md](CONTRIBUTING.md) covers building, the tests (which use a local test server, never the internet), the crash-point test knobs and commit style. The project follows its [Code of Conduct](CODE_OF_CONDUCT.md); [GOVERNANCE.md](GOVERNANCE.md) says how decisions are made and [SPONSORS.md](SPONSORS.md) how the project family is funded.
 
 ## Prior art
 
